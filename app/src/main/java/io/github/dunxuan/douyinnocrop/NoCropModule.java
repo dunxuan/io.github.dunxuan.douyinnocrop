@@ -149,50 +149,66 @@ public final class NoCropModule extends XposedModule {
     // ------------------------------------------------------------ 钩子安装
 
     /**
-     * Hook VideoItemParams.getAweme()：
-     * 1) 绑定/换视频时取到 Aweme → 提取宽高比（视频字段优先，图文回退 imageInfos）；
-     * 2) 顺手通过 params.mBaseFeedPlayerView.getVideoView() 拿到渲染 View 并适配；
-     * 3) 读不到宽高比时释放该 View（还原 + 忘记旧比例），绝不套用旧内容的比例。
+     * Hook VideoItemParams 上「返回 Aweme 的无参方法」——**按结构探测，不按名**。
+     *
+     * 40.6.0 叫 getAweme()，25.0.0 没有该方法、等价物是混淆名 LJIILLIIL()
+     * （同类的 LJIIJ() 存在但全 DEX 无调用点）。因此这里枚举该类层次上所有
+     * 无参、返回 Aweme 的方法并逐个挂上：多挂一个从不被调用的方法零成本，
+     * 而按名硬编码会在旧版直接失效。
      */
     private void installVideoBindHook(ClassLoader loader, List<HookHandle> olds) {
         try {
             Class<?> paramsCls = Class.forName(PARAMS_CLASS, false, loader);
-            final Method getAweme = paramsCls.getDeclaredMethod("getAweme");
-            final Field awemeField = paramsCls.getField("mAweme");
-            final Field playerField = paramsCls.getField("mBaseFeedPlayerView");
-            deopt("VideoItemParams.getAweme()", getAweme);
+            Class<?> awemeCls = Class.forName(
+                    "com.ss.android.ugc.aweme.feed.model.Aweme", false, loader);
+            List<Method> getters = Compat.awemeGetters(paramsCls, awemeCls);
+            if (getters.isEmpty()) {
+                log(Log.ERROR, TAG, "no Aweme getter found on VideoItemParams;"
+                        + " video fitting is disabled on this version");
+                return;
+            }
+            final Field awemeField = Compat.fieldInHierarchy(paramsCls, "mAweme");
+            final Field playerField = Compat.fieldInHierarchy(paramsCls, "mBaseFeedPlayerView");
 
-            Hooker hooker = chain -> {
-                Object result = chain.proceed();
-                try {
-                    Object params = chain.getThisObject();
-                    Object aweme = result != null ? result : awemeField.get(params);
-                    if (aweme == null) {
-                        return result; // 瞬时解绑：保持现状
+            StringBuilder names = new StringBuilder();
+            int hooked = 0;
+            for (final Method getter : getters) {
+                deopt("VideoItemParams." + getter.getName() + "()", getter);
+                Hooker hooker = chain -> {
+                    Object result = chain.proceed();
+                    try {
+                        Object params = chain.getThisObject();
+                        Object aweme = result != null ? result
+                                : (awemeField != null ? awemeField.get(params) : null);
+                        if (aweme == null) {
+                            return result; // 瞬时解绑：保持现状
+                        }
+                        VideoAspect.Info info = VideoAspect.info(aweme);
+                        float aspect = info != null ? info.aspect : 0f;
+                        boolean imagePost = info != null && info.imagePost;
+                        Object player = (playerField != null) ? playerField.get(params) : null;
+                        View view = Compat.viewOf(player);
+                        if (aspect > 0f) {
+                            // player 一并记录：attach 补偿时验证"该播放器的渲染 View"
+                            // 才是本 View，杜绝评论区 TextureView 误吃 pending
+                            FitApplier.apply(view, new FitApplier.FitState(
+                                    aspect, imagePost, params, false,
+                                    info != null ? info.aid : null, player));
+                        } else {
+                            FitApplier.release(view);
+                        }
+                    } catch (Throwable t) {
+                        log(Log.DEBUG, TAG, "bind-time apply skipped: " + t);
                     }
-                    float aspect = VideoAspect.read(aweme);
-                    boolean imagePost = VideoAspect.isImagePost(aweme);
-                    Object player = playerField.get(params);
-                    View view = resolveVideoView(player);
-                    if (aspect > 0f) {
-                        // player 一并记录：attach 补偿时验证"该播放器的渲染 View"
-                        // 才是本 View，杜绝评论区 TextureView 误吃 pending
-                        FitApplier.apply(view, new FitApplier.FitState(
-                                aspect, imagePost, params, false,
-                                VideoAspect.aid(aweme), player));
-                    } else {
-                        FitApplier.release(view);
-                    }
-                } catch (Throwable t) {
-                    log(Log.DEBUG, TAG, "bind-time apply skipped: " + t);
-                }
-                return result;
-            };
-            boolean replaced = installOrReplace("nocrop-video-bind", getAweme, hooker, olds);
-            log(Log.INFO, TAG, (replaced ? "replaced" : "hooked")
-                    + " VideoItemParams.getAweme");
+                    return result;
+                };
+                installOrReplace("nocrop-video-bind-" + getter.getName(), getter, hooker, olds);
+                hooked++;
+                names.append(hooked > 1 ? "," : "").append(getter.getName());
+            }
+            log(Log.INFO, TAG, "hooked " + hooked + " aweme getter(s): " + names);
         } catch (Throwable t) {
-            log(Log.ERROR, TAG, "failed to hook VideoItemParams.getAweme", t);
+            log(Log.ERROR, TAG, "failed to hook VideoItemParams aweme getters", t);
         }
     }
 
@@ -311,13 +327,23 @@ public final class NoCropModule extends XposedModule {
      * sA 执行后直接读该 VM 的活跃来源列表 a（LinkedList，语义名）的空否——
      * 这是状态机真值，避免镜像命令在守卫分支下漂移。
      * 任一 VM 活跃 = 清屏中；随后全量重算：进清屏 → 图文收缩，退清屏 → 面板门控还原。
+     *
+     * 可选能力：25.0.0 没有这个类（清屏由 X/j0v 管理器承担），
+     * 找不到就跳过——进清屏不额外收缩、退清屏无需还原，状态自洽，只损失清屏联动。
      */
     private void installCleanModeHook(ClassLoader loader, List<HookHandle> olds) {
+        Class<?> vmCls;
+        Class<?> cmdCls;
         try {
-            Class<?> vmCls = Class.forName(CLEAN_VM_CLASS, false, loader);
-            final Method sA = vmCls.getDeclaredMethod("sA",
-                    Class.forName(CLEAN_CMD_CLASS, false, loader),
-                    String.class, boolean.class);
+            vmCls = Class.forName(CLEAN_VM_CLASS, false, loader);
+            cmdCls = Class.forName(CLEAN_CMD_CLASS, false, loader);
+        } catch (Throwable missing) {
+            log(Log.INFO, TAG, "clean-mode anchor absent on this version;"
+                    + " clean-screen refit disabled (degraded)");
+            return;
+        }
+        try {
+            final Method sA = vmCls.getDeclaredMethod("sA", cmdCls, String.class, boolean.class);
             // CleanModeViewModel.a：活跃清屏来源列表（LinkedList，空 = 非清屏）
             final Field activeList = vmCls.getField("a");
             deopt("CleanModeViewModel.sA()", sA);
@@ -360,8 +386,13 @@ public final class NoCropModule extends XposedModule {
                     "com.ss.android.videoshop.api.VideoStateInquirer", false, loader);
             Class<?> entityCls = Class.forName(
                     "com.ss.android.videoshop.entity.PlayEntity", false, loader);
-            final Method m = layoutCls.getDeclaredMethod(
+            final Method m = Compat.methodInHierarchy(layoutCls,
                     "onVideoSizeChanged", inquirerCls, entityCls, int.class, int.class);
+            if (m == null) {
+                log(Log.WARN, TAG, "onVideoSizeChanged not found;"
+                        + " falling back to Aweme-declared aspect (degraded)");
+                return;
+            }
             deopt("VideoPatchLayout.onVideoSizeChanged()", m);
 
             Hooker hooker = chain -> {
@@ -418,10 +449,18 @@ public final class NoCropModule extends XposedModule {
                 }
             }
         }
-        hook(target)
-                .setId(id)
-                .setExceptionMode(ExceptionMode.PROTECTIVE)
-                .intercept(hooker);
+        // setId 是 API 102 才有的：降到 101 兼容旧管理器后，旧框架上调用会抛
+        // NoSuchMethodError，虽被外层 catch 吞掉，但结果是**所有钩子静默装不上**。
+        if (getApiVersion() >= 102) {
+            hook(target)
+                    .setId(id)
+                    .setExceptionMode(ExceptionMode.PROTECTIVE)
+                    .intercept(hooker);
+        } else {
+            hook(target)
+                    .setExceptionMode(ExceptionMode.PROTECTIVE)
+                    .intercept(hooker);
+        }
         return false;
     }
 
@@ -570,18 +609,12 @@ public final class NoCropModule extends XposedModule {
         return fallback;
     }
 
-    /** playerView（BaseFeedPlayerView 子类）→ 真正的渲染 View（TextureView 或 SurfaceView 容器）。 */
+    /**
+     * playerView（BaseFeedPlayerView 子类）→ 真正的渲染 View。
+     * 40.6.0 有语义名 getVideoView()；25.0.0 的基类没有，运行时子类才有，
+     * 且旧版可能整体改名——交给 Compat 做「名字 → 结构 → 两跳 holder」三级探测。
+     */
     private static View resolveVideoView(Object playerView) {
-        if (playerView == null) {
-            return null;
-        }
-        try {
-            Method getter = playerView.getClass().getMethod("getVideoView");
-            Object v = getter.invoke(playerView);
-            return (v instanceof View) ? (View) v : null;
-        } catch (Throwable ignored) {
-            // 不同 holder 子类可能没有该方法（如空播放器），跳过即可
-            return null;
-        }
+        return Compat.viewOf(playerView);
     }
 }

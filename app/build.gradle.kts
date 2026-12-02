@@ -10,8 +10,8 @@ android {
         applicationId = "io.github.dunxuan.douyinnocrop"
         minSdk = 28          // 抖音最低 Android 9；LSPosed 现代模块建议 ≥27
         targetSdk = 35
-        versionCode = 14
-        versionName = "1.2.0"
+        versionCode = 16
+        versionName = "1.3.0"
     }
 
     buildTypes {

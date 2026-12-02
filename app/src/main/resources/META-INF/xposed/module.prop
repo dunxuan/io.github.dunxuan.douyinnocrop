@@ -1,6 +1,9 @@
 # libxposed 现代模块清单（LSPosed 通过本文件识别模块与 API 版本）
-# min/target 均为 102：需要支持 API 102 的 LSPosed 版本
-minApiVersion=102
+# min 降到 101：旧版抖音用户往往也停在较老的管理器上，而 101 是拦截器链 /
+# ExceptionMode / deoptimize 的首个稳定版本（102 才加 setId/replaceHook/detach/热重载）。
+# 用到 102 能力的地方在代码里按 getApiVersion() 做了守卫，101 下自动退化。
+# 注意：经典 API（de.robv.android.xposed）的旧管理器本来就不加载现代模块，不在本模块支持范围。
+minApiVersion=101
 targetApiVersion=102
 
 # 静态作用域：模块只允许作用于 scope.list 列出的应用（抖音），
