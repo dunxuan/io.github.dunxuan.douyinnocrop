@@ -38,8 +38,8 @@ v1.2.1(versionCode 15)。在 v1.2.0 基础上的要点(回应 issue #3 的滑动
 - **清屏重算收敛**:`sA` 连发(清屏是动画)时,只有活跃状态真的翻转才全量重算
 - **日志可控**:热路径 `Log.d` 收进 `Log.isLoggable` 开关(需重启进程生效)
 - **后台线程兜底**:`post` 路径补 `try/catch`,原来非主线程 rebind 抛异常会炸宿主主线程
-- **归因日志**:`bind calls / memoHits / listenerFits` 每 512 次一行,用于区分
-  反射风暴 / 布局抖动 / 日志风暴,详见 [`docs/perf.md`](docs/perf.md)
+- **调试开关**:热路径日志默认关闭;排查时可 `adb shell setprop log.tag.DouYinNoCrop DEBUG`
+  后冷启动抖音。详见 [`docs/perf.md`](docs/perf.md)
 
 **未改动 `deoptimize()`**:其单次开销是纳秒级,解释不了报告里的 CPU 占用;
 移除会带来「钩子被 JIT 内联后间歇性不触发」这一更难复现的问题。
