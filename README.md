@@ -17,7 +17,19 @@ original aspect ratio — no more left/right cropping.
 
 ## 版本 / Version
 
-当前版本 **v1.2.1**(versionCode 15)。在 v1.2.0 基础上的要点(回应 issue #3 的滑动卡顿):
+当前版本 **v1.3.0**(versionCode 16)。在 v1.2.1 基础上的要点(回应 issue #2 的旧版支持):
+
+- **锚点改为结构探测**:五个钩子锚点不再按固定名字硬编码,而是「语义名优先 → 结构匹配兜底
+  → 解析不到就降级」。代码里没有任何版本号分支
+- **已用抖音 25.0.0 实测核对**:该版本 `VideoItemParams` 没有 `getAweme()`(等价物是混淆名
+  `LJIILLIIL()`)、`Aweme` 没有 `getAid()`、`Video` 的比例字段是语义名 `width/height`
+  (40.6.0 反而是短名 `t/s`)、且**没有 `CleanModeViewModel`**
+- **`minApiVersion` 降到 101**:`setId` 等 102 才有的能力按 `getApiVersion()` 守卫,
+  老一代管理器也能加载;经典 API(`de.robv.android.xposed`)的管理器仍不在支持范围
+- **降级可诊断**:安装期逐项打印每个锚点 `hooked / absent`;门控拒绝打印限频 INFO
+- 跨版本矩阵与未验证项见 [`docs/compat.md`](docs/compat.md)
+
+v1.2.1(versionCode 15)。在 v1.2.0 基础上的要点(回应 issue #3 的滑动卡顿):
 
 - **热路径反射缓存**:`VideoAspect` 按类缓存方法/字段句柄(含否定缓存),并按内容实例缓存
   比例;`getAweme()` 在 40.6.0 里有 4783 个调用点,原来每次调用都重新反射一遍
@@ -85,33 +97,37 @@ so the surface ratio equals the video ratio and nothing gets cropped.
 
 ## 现代 API 特性 / Modern API features
 
-模块完全基于 **libxposed API 102**,不含任何旧版 API(`de.robv.android.xposed` /
-`XposedHelpers` / `assets/xposed_init` / `xposedscope` meta-data 一概不用):
+模块基于 **libxposed 现代 API**,`minApiVersion=101` / `targetApiVersion=102`,
+不含任何旧版 API(`de.robv.android.xposed` / `XposedHelpers` / `assets/xposed_init` /
+`xposedscope` meta-data 一概不用)。101 是拦截器链 / `ExceptionMode` / `deoptimize`
+的首个稳定版本;标注 **(102)** 的项在 101 框架上自动退化,有守卫:
 
 | 特性 | 配置 | 说明 |
 |---|---|---|
 | **静态作用域** | `module.prop: staticScope=true` | 作用域锁死为 `scope.list` 里的抖音,用户在 LSPosed 中**不能**勾选其他应用,杜绝误注入 |
-| **热重载** | `module.prop: autoHotReload=true` + `onHotReloading`/`onHotReloaded` | 更新 APK 后把新代码热重载进正在运行的抖音进程,免强停重启;换代时交出适配状态(只含宿主 View 与基本类型,不含模块类),新代用 `replaceHook` **原子接管**四条钩子,新旧钩子之间不留空档 |
-| **反优化** | `deoptimize()` | 四个锚点逐一反优化,防止 JIT 把小方法内联进调用点后绕过钩子 |
-| **进程摘除** | `detach()` | WebView 沙箱等无关进程直接摘掉模块,不再收后续生命周期回调 |
+| **热重载 (102)** | `module.prop: autoHotReload=true` + `onHotReloading`/`onHotReloaded` | 更新 APK 后把新代码热重载进正在运行的抖音进程,免强停重启;换代时交出适配状态(只含宿主 View 与基本类型,不含模块类),新代用 `replaceHook` **原子接管**钩子,新旧钩子之间不留空档 |
+| **反优化** | `deoptimize()` | 各锚点逐一反优化,防止 JIT 把小方法内联进调用点后绕过钩子 |
+| **进程摘除 (102)** | `detach()` | WebView 沙箱等无关进程直接摘掉模块,不再收后续生命周期回调 |
 | **异常模式** | `exceptionMode=protective` | 与代码里每条 hook 的 `setExceptionMode(PROTECTIVE)` 一致 |
-| **钩子 id** | `setId()` | 四条钩子各有稳定 id,同 id 再安装即原子替换 |
+| **钩子 id (102)** | `setId()` | 每条钩子有稳定 id,同 id 再安装即原子替换;**由 `getApiVersion() >= 102` 守卫**,101 框架上跳过(否则会抛 `NoSuchMethodError`,被外层 catch 吞掉后所有钩子静默装不上) |
 
 作用域列表只有抖音一个包名(`scope.list`),见下节"要求"。
 
 补充说明:
 
 - **热重载**依赖框架实现 API 102 热重载;框架不支持或拒绝时无副作用,
-  模块更新照常在下次强停重启抖音后生效
-- **未接入** libxposed `service`(状态页 / Remote Preferences / 动态申请作用域):
+  模块更新照常在下次强停重启抖音后生效- **未接入** libxposed `service`(状态页 / Remote Preferences / 动态申请作用域):
   模块没有自己的界面,也没有需要跨进程同步的配置;静态作用域下动态申请作用域同样无意义
 
 ## 要求 / Requirements
 
-- **LSPosed**(支持 Modern Xposed API 102 的版本)
+- **LSPosed**(支持 libxposed 现代 API 101 及以上;要热重载 / `detach` / 静态作用域
+  等 102 能力则需 102)
 - **作用域**:`com.ss.android.ugc.aweme`(抖音)。本模块为**静态作用域**
   (`staticScope=true`),LSPosed 里该模块的作用域固定为抖音,不可添加其他应用
 - Android 9+ (minSdk 28)
+- **抖音版本**:适配主 Feed / 详情播放器 / 清屏全屏三类界面。锚点按结构探测,
+  40.6.0 与 25.0.0 均已核对;其他版本的降级情况见 [`docs/compat.md`](docs/compat.md)
 
 ## 安装 / Install
 

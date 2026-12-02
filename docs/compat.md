@@ -42,9 +42,24 @@ CLEAN_MODE   → 清屏进出重算
 
 - 101 是拦截器链、`ExceptionMode`、`deoptimize` 的首个稳定版本；102 才有 `setId`、
   `replaceHook`、`detach`、热重载。
-- `setId` 已按 `getApiVersion() >= 102` 守卫——否则在 101 框架上会抛
-  `NoSuchMethodError`，被外层 catch 吞掉，结果是**所有钩子静默装不上**。
+- **三处 102 用法都必须显式守卫**，libxposed 自带的 lint 规则 `XposedNewApi` 会在
+  `minApiVersion=101` 时报错：
+  - `detach()`（进程摘除）
+  - `HookHandle.getId()`（热重载时筛选上代钩子）
+  - `HookHandle.replaceHook()`（原子接管）
+
+  只用 `try/catch` 兜住是**不够**的：`setId` 在 101 上抛 `NoSuchMethodError`，
+  被外层 catch 吞掉后结果是**所有钩子静默装不上**。守卫写成 `getApiVersion() >= 102`
+  既是运行时保护，也是给读者的契约声明。
 - 经典 API（`de.robv.android.xposed`）的旧管理器不加载现代模块，不在支持范围。
+
+### 验证
+
+```powershell
+.\gradlew.bat lintDebug    # XposedNewApi 零报错是降 minApi 的必要条件
+```
+
+改动 API 版本门槛后必须跑一次；当前两条分支均为 0 error / 0 warning。
 
 ## 新增版本时怎么验
 
