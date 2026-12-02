@@ -20,9 +20,11 @@ android {
     }
 
     lint {
-        // "targetSdk 不是最新" 对纯 hook 模块不构成风险，且刻意保持 35（见上）。
-        // 关掉这条建议性检查，让 lint 输出只剩真正需要处理的问题。
+        // 两条都是"建议性"检查，对纯 hook 模块没有实际作用面：
+        // - OldTargetApi：targetSdk 刻意保持 35（模块无组件，行为变更无影响）
+        // - MissingApplicationIcon：模块不是可从桌面启动的应用，不提供 launcher 图标
         disable += "OldTargetApi"
+        disable += "MissingApplicationIcon"
         abortOnError = true
     }
 
