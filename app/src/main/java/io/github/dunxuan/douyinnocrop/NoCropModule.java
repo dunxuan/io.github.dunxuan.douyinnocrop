@@ -74,6 +74,32 @@ public final class NoCropModule extends XposedModule {
     /** 每个 ClassLoader 只安装一次（进程可能加载多个包） */
     private static final Map<ClassLoader, Boolean> INSTALLED = new WeakHashMap<>();
 
+    /**
+     * params → 上次绑定结果（aweme 句柄 / 渲染 View / 是否成功读到比例）。
+     *
+     * getAweme() 在 feed 中是每秒数十次的高频调用，而同一 params 上"内容没换、
+     * 渲染 View 没换"的重复调用占绝大多数——重复跑整套适配只是把同样的绝对像素
+     * 再写一遍。命中即直接返回；容器尺寸变化由布局监听独立负责，不会因此漏适配。
+     *
+     * 弱键弱值：params 与 View 回收后条目自动消失。竞态的最坏结果只是多跑一次全量路径。
+     * 注意：比例读取失败（aspect<=0）**不写**有效标记，字段异步补齐后必须能重试。
+     */
+    private static final Map<Object, Cache> BOUND = new WeakHashMap<>();
+
+    private static final class Cache {
+        Object aweme;
+        View view;
+        /** true = 上次读到了有效比例并已适配；false 的条目永不被命中。 */
+        boolean ok;
+    }
+
+    /** 早退命中计数：配合日志做「实际适配次数 vs getAweme 调用次数」归因。 */
+    private static volatile long memoHits;
+
+    /** getAweme 调用计数与归因日志节流（每 512 次打一行，开销可忽略）。 */
+    private static final java.util.concurrent.atomic.AtomicLong BIND_CALLS =
+            new java.util.concurrent.atomic.AtomicLong();
+
     /** 首次安装时没有"上代钩子"可接管。 */
     private static final List<HookHandle> HOOKS_NONE = Collections.emptyList();
 
@@ -170,18 +196,44 @@ public final class NoCropModule extends XposedModule {
                     if (aweme == null) {
                         return result; // 瞬时解绑：保持现状
                     }
-                    float aspect = VideoAspect.read(aweme);
-                    boolean imagePost = VideoAspect.isImagePost(aweme);
                     Object player = playerField.get(params);
                     View view = resolveVideoView(player);
+                    if ((BIND_CALLS.incrementAndGet() & 0x1FF) == 0) {
+                        log(Log.INFO, TAG, "bind calls=" + BIND_CALLS.get()
+                                + " memoHits=" + memoHits + " " + FitApplier.statsLine());
+                    }
+                    // 早退：同一 params 上仍是同一条内容、渲染 View 没换、状态还在 → 直接返回。
+                    // 这就是 getAweme 每秒数十次调用里的绝大多数情况；容器尺寸变化由布局
+                    // 监听独立驱动，这里跳过不会漏适配。比例读失败（ok=false）不参与命中，
+                    // 字段异步补齐后仍能重试。
+                    Cache c;
+                    synchronized (BOUND) {
+                        c = BOUND.get(params);
+                    }
+                    if (c != null && c.aweme == aweme && c.view == view
+                            && FitApplier.hasState(view) && c.ok) {
+                        memoHits++;
+                        return result;
+                    }
+                    VideoAspect.Info info = VideoAspect.info(aweme);
+                    float aspect = info != null ? info.aspect : 0f;
+                    boolean imagePost = info != null && info.imagePost;
+                    String aid = info != null ? info.aid : null;
                     if (aspect > 0f) {
                         // player 一并记录：attach 补偿时验证"该播放器的渲染 View"
                         // 才是本 View，杜绝评论区 TextureView 误吃 pending
                         FitApplier.apply(view, new FitApplier.FitState(
-                                aspect, imagePost, params, false,
-                                VideoAspect.aid(aweme), player));
+                                aspect, imagePost, params, false, aid, player));
                     } else {
                         FitApplier.release(view);
+                    }
+                    Cache put = new Cache();
+                    put.aweme = aweme;
+                    put.view = view;
+                    put.ok = aspect > 0f;
+                    // 钩子可能跑在任意线程（getAweme 不保证主线程），WeakHashMap 必须外部同步
+                    synchronized (BOUND) {
+                        BOUND.put(params, put);
                     }
                 } catch (Throwable t) {
                     log(Log.DEBUG, TAG, "bind-time apply skipped: " + t);
@@ -329,8 +381,11 @@ public final class NoCropModule extends XposedModule {
                     Object list = activeList.get(vm);
                     boolean active = (list instanceof java.util.Collection)
                             && !((java.util.Collection<?>) list).isEmpty();
-                    FitApplier.noteCleanVm(vm, active);
-                    FitApplier.refitAll();
+                    // 只有活跃状态真的翻转才全量重算：清屏是动画，sA 会连发，
+                    // 每次 refitAll 等于把门控链按帧率重跑一遍。
+                    if (FitApplier.noteCleanVm(vm, active)) {
+                        FitApplier.refitAll();
+                    }
                 } catch (Throwable t) {
                     log(Log.DEBUG, TAG, "clean-mode refit skipped: " + t);
                 }
@@ -570,18 +625,53 @@ public final class NoCropModule extends XposedModule {
         return fallback;
     }
 
+    /** 播放器运行时类 → getVideoView 句柄（缺省为 null，含否定缓存）。 */
+    private static final Map<Class<?>, Method> VIDEO_VIEW_GETTERS = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** 标记"该运行时类没有 getVideoView"，避免每次调用都走一次 getMethod 失败路径。 */
+    private static final Method NO_GETTER;
+
+    static {
+        try {
+            NO_GETTER = NoCropModule.class.getDeclaredMethod("noGetterMarker");
+        } catch (NoSuchMethodException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    @SuppressWarnings("unused")
+    private static void noGetterMarker() {
+    }
+
     /** playerView（BaseFeedPlayerView 子类）→ 真正的渲染 View（TextureView 或 SurfaceView 容器）。 */
     private static View resolveVideoView(Object playerView) {
         if (playerView == null) {
             return null;
         }
+        Class<?> cls = playerView.getClass();
+        Method getter = VIDEO_VIEW_GETTERS.get(cls);
+        if (getter == null) {
+            try {
+                getter = cls.getMethod("getVideoView");
+            } catch (Throwable ignored) {
+                getter = NO_GETTER; // 该类没有该方法：记住，别再找
+            }
+            VIDEO_VIEW_GETTERS.put(cls, getter);
+        }
+        if (getter == NO_GETTER) {
+            return null;
+        }
         try {
-            Method getter = playerView.getClass().getMethod("getVideoView");
             Object v = getter.invoke(playerView);
             return (v instanceof View) ? (View) v : null;
         } catch (Throwable ignored) {
-            // 不同 holder 子类可能没有该方法（如空播放器），跳过即可
+            // 空播放器等实现可能抛异常，按没有渲染 View 处理
             return null;
         }
+    }
+
+    /** 早退命中次数（调试/归因用）。 */
+    static long memoHits() {
+        return memoHits;
     }
 }
