@@ -6,3 +6,6 @@ local.properties
 /app/release/
 captures/
 .DS_Store
+
+# 本地测试产物（截图、临时脚本，不进仓库）
+.tmp/
