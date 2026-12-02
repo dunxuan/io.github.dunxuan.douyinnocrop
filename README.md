@@ -27,8 +27,8 @@ original aspect ratio — no more left/right cropping.
 - **清屏重算收敛**:`sA` 连发(清屏是动画)时,只有活跃状态真的翻转才全量重算
 - **日志可控**:热路径 `Log.d` 收进 `Log.isLoggable` 开关(需重启进程生效)
 - **后台线程兜底**:`post` 路径补 `try/catch`,原来非主线程 rebind 抛异常会炸宿主主线程
-- **归因日志**:`bind calls / memoHits / listenerFits` 每 512 次一行,用于区分
-  反射风暴 / 布局抖动 / 日志风暴,详见 [`docs/perf.md`](docs/perf.md)
+- **调试开关**:热路径日志默认关闭;排查时可 `adb shell setprop log.tag.DouYinNoCrop DEBUG`
+  后冷启动抖音。详见 [`docs/perf.md`](docs/perf.md)
 
 **未改动 `deoptimize()`**:其单次开销是纳秒级,解释不了报告里的 CPU 占用;
 移除会带来「钩子被 JIT 内联后间歇性不触发」这一更难复现的问题。
@@ -120,7 +120,8 @@ so the surface ratio equals the video ratio and nothing gets cropped.
 3. 作用域已固定为 **抖音**(静态作用域,无需也不能更改)
 4. 强行停止并重启抖音
 
-验证日志:`adb logcat -s DouYinNoCrop:D`
+生效后,主 Feed / 详情播放器 / 清屏全屏里的视频会按原始比例完整显示,左右不再被裁,
+多余区域显示背景。
 
 ## 构建 / Build
 

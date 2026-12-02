@@ -21,12 +21,12 @@
 **没有动 `deoptimize()`**：它让锚点退出 JIT 内联，单次成本增加是纳秒级，量级解释不了 99% CPU；
 而移除它的代价是「钩子被内联后间歇性不触发」——更难复现的 bug。
 
-## 怎么归因
+## 怎么归因（开发者自查，不要求用户配合）
 
-打开热路径日志：
+打开热路径日志（仅本地复现时用）：
 
 ```bash
-adb shell setprop log.tag.DouYinNoCrop DEBUG   # 打开热路径日志（改完需重启抖音进程）
+adb shell setprop log.tag.DouYinNoCrop DEBUG   # 改完需冷启动抖音进程
 ```
 
 > 该开关在类加载时定格：改 prop 之后必须冷启动抖音，否则已经起来的进程仍是旧级别。
@@ -34,18 +34,18 @@ adb shell setprop log.tag.DouYinNoCrop DEBUG   # 打开热路径日志（改完�
 `getAweme` 每 512 次调用会打一行：
 
 ```
-bind calls=512 memoHits=497 states=3 watches=3 listenerFits=12
+bind calls=512 memoHits=497 states=3 listenerFits=12
 ```
 
-三个数分别对应三种病因：
+三个数对应三种病因，据此决定下一步查哪里：
 
 | 现象 | 含义 | 下一步 |
 |---|---|---|
-| `memoHits / calls` 很高，`listenerFits` 每秒只涨个位数 | 重复绑定已被吃掉，反射风暴不存在 | 看日志量与写入 |
-| `listenerFits` 每秒 > 50 且持续 | 容器在逐帧重排 → **布局抖动**假设成立 | 用 `fit` 那行日志看 cw/ch 与 target 是否来回翻转（收缩↔还原振荡） |
+| `memoHits / calls` 很高，`listenerFits` 每秒只涨个位数 | 重复绑定已被吃掉，反射风暴不存在 | 查写入频率与日志量 |
+| `listenerFits` 每秒 > 50 且持续 | 容器在逐帧重排 → **布局抖动**假设成立 | 看 `fit` 那行日志里 cw/ch 与 target 是否来回翻转（收缩↔还原振荡） |
 | 两者都正常但 CPU 仍高 | 归因到日志写入或宿主自身 | 关掉 DEBUG 再测 |
 
-`listenerFits` 是**累计值**，测的时候取两个时间点做差。
+`listenerFits` 是**累计值**，取两个时间点做差。
 
 ## 行为变化（release note 要写）
 
