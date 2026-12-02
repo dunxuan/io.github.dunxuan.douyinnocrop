@@ -83,8 +83,14 @@ final class VideoAspect {
             }
         }
         Info fresh = extract(aweme);
-        synchronized (INFO_CACHE) {
-            INFO_CACHE.put(aweme, fresh);
+        // 只缓存**有效**结果。宿主可能在首次读取之后才往同一个 Aweme 实例回填
+        // Video 宽高 / imageInfos（弱网、图文异步解析），把 0 冻结下来会让这条内容
+        // 永久保持裁剪——正是 1.2.0 "读不到就 release，下次重绑能捡回来"的行为。
+        // 结构句柄已缓存，重算只是几次 Field.get，成本可忽略。
+        if (isSane(fresh.aspect)) {
+            synchronized (INFO_CACHE) {
+                INFO_CACHE.put(aweme, fresh);
+            }
         }
         return fresh;
     }

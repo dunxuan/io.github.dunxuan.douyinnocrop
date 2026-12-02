@@ -52,7 +52,8 @@ final class FitApplier {
 
     /**
      * 热路径日志开关：默认跟随 logcat 的 tag 级别（release 下为关）。
-     * 需要排查时：adb shell setprop log.tag.DouYinNoCrop DEBUG。
+     * 排查时：adb shell setprop log.tag.DouYinNoCrop DEBUG，然后**重启抖音进程**——
+     * 该值在类加载时定格，改 prop 不影响已加载的进程。
      * fit / 布局监听每秒可能命中几十次，字符串拼接与 logd 写入是实打实的开销，
      * 因此这里不再无条件 Log.d。
      */
@@ -135,6 +136,9 @@ final class FitApplier {
         int cw;
         int ch;
         Class<?> actCls;
+        /** 窗口身份：评论面板是独立 Dialog 窗口，尺寸可能与 Activity 窗口恰好相同，
+         *  只看 cw/ch 会漏判——判据 5 的真实输入就是这个 rootView。 */
+        View root;
     }
 
     /**
@@ -667,9 +671,10 @@ final class FitApplier {
     private static boolean commentGate(View video, FitState state, int cw, int ch) {
         Activity act = activityOf(video);
         Class<?> actCls = (act != null) ? act.getClass() : null;
+        View root = video.getRootView();
         long now = android.os.SystemClock.uptimeMillis();
         CommentGate g = COMMENT_GATES.get(video);
-        if (g != null && g.cw == cw && g.ch == ch && g.actCls == actCls
+        if (g != null && g.cw == cw && g.ch == ch && g.actCls == actCls && g.root == root
                 && now - g.at < COMMENT_TTL_MS) {
             return g.comment;
         }
@@ -680,6 +685,7 @@ final class FitApplier {
         fresh.cw = cw;
         fresh.ch = ch;
         fresh.actCls = actCls;
+        fresh.root = root;
         COMMENT_GATES.put(video, fresh);
         return comment;
     }
