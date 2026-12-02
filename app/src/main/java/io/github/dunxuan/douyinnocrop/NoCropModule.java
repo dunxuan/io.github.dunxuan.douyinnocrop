@@ -671,9 +671,4 @@ public final class NoCropModule extends XposedModule {
     private static View resolveVideoView(Object playerView) {
         return Compat.viewOf(playerView);
     }
-
-    /** 早退命中次数（调试/归因用）。 */
-    static long memoHits() {
-        return memoHits;
-    }
 }

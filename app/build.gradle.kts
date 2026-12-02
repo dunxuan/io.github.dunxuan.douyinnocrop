@@ -4,15 +4,26 @@ plugins {
 
 android {
     namespace = "io.github.dunxuan.douyinnocrop"
-    compileSdk = 37          // 本机已安装 platforms/android-37.0
+    // 与已安装平台（android-37.0）对齐。模块只用到 API 1 级别的系统接口
+    // （Log / SystemClock / View 布局），compileSdk 提高不影响产物的运行要求。
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "io.github.dunxuan.douyinnocrop"
         minSdk = 28          // 抖音最低 Android 9；LSPosed 现代模块建议 ≥27
+        // 保持 35 不动：模块只有 <application>（无 activity/service/provider/receiver），
+        // targetSdk 的行为变更对本模块没有作用面，没必要为追新扩大变更范围。
         targetSdk = 35
         versionCode = 16
         versionName = "1.3.0"
 
+    }
+
+    lint {
+        // "targetSdk 不是最新" 对纯 hook 模块不构成风险，且刻意保持 35（见上）。
+        // 关掉这条建议性检查，让 lint 输出只剩真正需要处理的问题。
+        disable += "OldTargetApi"
+        abortOnError = true
     }
 
     buildTypes {
