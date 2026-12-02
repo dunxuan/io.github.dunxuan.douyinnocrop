@@ -50,6 +50,26 @@ final class FitApplier {
 
     private static final String TAG = "DouYinNoCrop";
 
+    /**
+     * 热路径日志开关：默认跟随 logcat 的 tag 级别（release 下为关）。
+     * 排查时：adb shell setprop log.tag.DouYinNoCrop DEBUG，然后**重启抖音进程**——
+     * 该值在类加载时定格，改 prop 不影响已加载的进程。
+     * fit / 布局监听每秒可能命中几十次，字符串拼接与 logd 写入是实打实的开销，
+     * 因此这里不再无条件 Log.d。
+     */
+    private static final boolean DEBUG_LOG = Log.isLoggable(TAG, Log.DEBUG);
+
+    private static void logd(String msg) {
+        if (DEBUG_LOG) {
+            Log.d(TAG, msg);
+        }
+    }
+
+    /** 低频/异常路径日志：不做开关，但调用点已在缓存外，正常不会重复命中。 */
+    private static void logi(String msg) {
+        Log.i(TAG, msg);
+    }
+
     /** 某条内容/某个 View 的收缩状态。 */
     static final class FitState {
         final float aspect;
@@ -83,8 +103,10 @@ final class FitApplier {
         }
     }
 
-    /** video → 当前状态；弱引用，仅主线程读写。 */
-    private static final Map<View, FitState> STATES = new WeakHashMap<>();
+    /** video → 当前状态；弱引用，仅主线程读写。包装为同步表：hasState 会被 bind 钩子
+     *  （任意线程）调用，WeakHashMap 并发读也可能在扩容时出错。 */
+    private static final Map<View, FitState> STATES =
+            java.util.Collections.synchronizedMap(new WeakHashMap<>());
 
     /** video → {原始宽, 原始高, 本模块写入的宽, 本模块写入的高}；仅主线程。 */
     private static final Map<View, int[]> ORIGINALS = new WeakHashMap<>();
@@ -94,6 +116,30 @@ final class FitApplier {
 
     /** video → 当前挂载的容器尺寸监听；容器变化时换挂。仅主线程。 */
     private static final Map<View, Watch> WATCHES = new WeakHashMap<>();
+
+    /**
+     * video → 评论上下文判定缓存。
+     *
+     * 判定要遍历视图树、解包 ContextWrapper、扫 Activity 的 FragmentManager（每个
+     * Fragment 反射 isAdded/isHidden/getView），是本模块最重的一次门控计算，
+     * 而它只在「这条内容第一次适配」「容器尺寸变了」「换 Activity」时才可能变。
+     * 因此缓存结果 + 200ms TTL + 容器尺寸/Activity 变化立即失效，
+     * 把每秒几十次的 fragment 扫描降到个位数。
+     */
+    private static final Map<View, CommentGate> COMMENT_GATES = new WeakHashMap<>();
+
+    private static final long COMMENT_TTL_MS = 200L;
+
+    private static final class CommentGate {
+        long at;
+        boolean comment;
+        int cw;
+        int ch;
+        Class<?> actCls;
+        /** 窗口身份：评论面板是独立 Dialog 窗口，尺寸可能与 Activity 窗口恰好相同，
+         *  只看 cw/ch 会漏判——判据 5 的真实输入就是这个 rootView。 */
+        View root;
+    }
 
     /**
      * video → 播放器回调的真实宽高比（VideoPatchLayout.onVideoSizeChanged）。
@@ -149,17 +195,25 @@ final class FitApplier {
         }
     }
 
-    /** sA 状态机执行完毕后回写该 ViewModel 的清屏状态（来源列表 a 是否为空）。 */
-    static void noteCleanVm(Object vm, boolean active) {
+    /**
+     * sA 状态机执行完毕后回写该 ViewModel 的清屏状态（来源列表 a 是否为空）。
+     * 返回 true 表示该 VM 的活跃状态**确实翻转了**（调用方据此决定要不要 refitAll——
+     * 清屏是动画，sA 可能连发，每次全量重算等于把门控链按帧率跑）。
+     */
+    static boolean noteCleanVm(Object vm, boolean active) {
         if (vm == null) {
-            return;
+            return false;
         }
         synchronized (CLEAN_VMS) {
+            boolean was = CLEAN_VMS.containsKey(vm);
             if (active) {
                 CLEAN_VMS.put(vm, Boolean.TRUE);
             } else {
                 CLEAN_VMS.remove(vm);
             }
+            // 返回"状态真的翻转了吗"：sA 是清屏动画的入口，可能连发，
+            // 只有空前缀/空后缀变化时才值得跑全量 refit。
+            return was != active;
         }
     }
 
@@ -210,7 +264,7 @@ final class FitApplier {
                     // VideoItemParams，评论动图的 TextureView 永远匹配不上主视频的
                     // player → 拒绝，从源头杜绝 pending 跨内容污染。
                     if (!isPendingOwner(state, video)) {
-                        Log.d(TAG, "attach ignored: pending not owned by this view");
+                        logd("attach ignored: pending not owned by this view");
                         return;
                     }
                 }
@@ -275,11 +329,32 @@ final class FitApplier {
                 STATES.remove(video);
                 REAL.remove(video);
                 REAL_AID.remove(video);
+                COMMENT_GATES.remove(video);
                 unwatch(video);
                 undo(video);
             }
         });
     }
+
+    /** 该 View 当前是否仍被本模块跟踪（bind 侧做早退判定时用，避免反复全量重算）。 */
+    static boolean hasState(View video) {
+        return video != null && STATES.containsKey(video);
+    }
+
+    /**
+     * 一行归因数据：跟踪中的 View 数、监听实际触发 fit 的总次数。
+     * 「fit 次数 / 秒」持续偏高就是布局抖动的直接证据（issue #3 的 99% CPU 假设）。
+     * 只读常量 + 同步表的 size，不遍历 WeakHashMap（bind 钩子在别的线程调用本方法）。
+     */
+    static String statsLine() {
+        return "states=" + STATES.size() + " listenerFits=" + listenerFits;
+    }
+
+    /** 布局监听实际触发 fit 的累计次数（只增，主线程写、任意线程读）。 */
+    private static volatile long listenerFits;
+
+    /** 门控三拒绝日志的限频时间戳（旧版容器层级不同，需要可诊断）。 */
+    private static long lastScopeLogAt;
 
     /**
      * 播放器真实尺寸回调（VideoPatchLayout.onVideoSizeChanged）。
@@ -301,7 +376,7 @@ final class FitApplier {
             public void run() {
                 View target = findTracked(root);
                 if (target == null) {
-                    Log.d(TAG, "player size " + width + "x" + height
+                    logd("player size " + width + "x" + height
                             + " but no tracked view in subtree");
                     return;
                 }
@@ -320,7 +395,7 @@ final class FitApplier {
                     watch(target, container);
                     fit(target, container, fresh);
                 }
-                Log.d(TAG, "real size " + width + "x" + height
+                logd("real size " + width + "x" + height
                         + " overrides aspect=" + aspect);
             }
         });
@@ -363,12 +438,21 @@ final class FitApplier {
 
     // ------------------------------------------------------------ 内部实现
 
-    /** 主线程直接执行，否则 post 到 View 队列。 */
+    /** 主线程直接执行，否则 post 到 View 队列。post 路径必须兜异常：炸的是宿主主线程。 */
     private static void runOnMain(final View video, final Runnable r) {
         if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
             r.run();
         } else {
-            video.post(r);
+            video.post(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        r.run();
+                    } catch (Throwable t) {
+                        Log.e(TAG, "deferred fit failed: " + t);
+                    }
+                }
+            });
         }
     }
 
@@ -409,9 +493,9 @@ final class FitApplier {
         }
 
         // 门控零：评论区一律不碰（评论动图/评论图片查看器/评论 feed，无论容器多像全屏）。
-        if (isCommentContext(video, state)) {
+        if (commentGate(video, state, cw, ch)) {
             undo(video);
-            Log.d(TAG, "skip comment context");
+            logd("skip comment context");
             return;
         }
         // 门控一：场所白名单——只处理用户点名的三处：
@@ -419,7 +503,7 @@ final class FitApplier {
         //   搜索列表、广告页、商城等其余界面一律还原、保持抖音原生行为。
         if (!inAllowedScope(video)) {
             undo(video);
-            Log.d(TAG, "skip out-of-scope context");
+            logd("skip out-of-scope context");
             return;
         }
         // 门控二（图片类内容专用，双保险）：
@@ -429,19 +513,28 @@ final class FitApplier {
         if (state.imagePost) {
             if (panelShown(state)) {
                 undo(video);
-                Log.d(TAG, "skip detail image browse (panel shown)");
+                logd("skip detail image browse (panel shown)");
                 return;
             }
             if (isDetailActivity(video) && !cleanActive()) {
                 undo(video);
-                Log.d(TAG, "skip detail activity (not clean mode)");
+                logd("skip detail activity (not clean mode)");
                 return;
             }
         }
-        // 门控三：非全屏容器（搜索卡片等）保持抖音原生 cover 填充
+        // 门控三：非全屏容器（搜索卡片等）保持抖音原生 cover 填充。
+        // 旧版（如 25.0.0）上渲染 View 可能是播放器 holder 内部的一层包裹，
+        // 直接父容器不满足全屏阈值 → 这里会被拒绝，表现为"装了没效果"。
+        // 因此加一条限频 INFO（5s 一条），用户贴日志就能定位是哪一层容器被拒。
         if (!isFullscreenLevel(container, cw, ch)) {
             undo(video);
-            Log.d(TAG, "skip non-fullscreen container " + cw + "x" + ch);
+            long now = android.os.SystemClock.uptimeMillis();
+            if (now - lastScopeLogAt > 5000L) {
+                lastScopeLogAt = now;
+                logi("skip non-fullscreen container " + cw + "x" + ch
+                        + " container=" + container.getClass().getName()
+                        + " view=" + video.getClass().getName());
+            }
             return;
         }
 
@@ -478,7 +571,7 @@ final class FitApplier {
         lp.height = targetH;
         video.setLayoutParams(lp);
         markWritten(video, targetW, targetH);
-        Log.d(TAG, "fit " + cw + "x" + ch + " -> "
+        logd("fit " + cw + "x" + ch + " -> "
                 + targetW + "x" + targetH + " (aspect=" + aspect + ")");
     }
 
@@ -523,7 +616,7 @@ final class FitApplier {
                 changed = true;
             }
             if (changed) {
-                Log.d(TAG, "scale-fit DraweeView -> FIT_CENTER");
+                logd("scale-fit DraweeView -> FIT_CENTER");
             }
         } catch (Throwable t) {
             logOnce("scale-fit reflection failed: " + t);
@@ -559,7 +652,7 @@ final class FitApplier {
                     && orig[0] == ImageView.ScaleType.CENTER_CROP) {
                 iv.setScaleType((ImageView.ScaleType) orig[0]);
             }
-            Log.d(TAG, "restore DraweeView scaleType");
+            logd("restore DraweeView scaleType");
         } catch (Throwable t) {
             logOnce("scale restore reflection failed: " + t);
         }
@@ -581,6 +674,32 @@ final class FitApplier {
             return true; // 窗口还没测量出来：按全屏处理，避免主 Feed 因时序漏适配
         }
         return cw >= rw * 0.85f && ch >= rh * 0.40f;
+    }
+
+    /**
+     * 评论上下文判定（带缓存）。命中条件：同一容器尺寸、同一 Activity、TTL 内。
+     * 三者任一变化都说明界面状态变了，立即重算——面板开合、进详情都会改变它们。
+     */
+    private static boolean commentGate(View video, FitState state, int cw, int ch) {
+        Activity act = activityOf(video);
+        Class<?> actCls = (act != null) ? act.getClass() : null;
+        View root = video.getRootView();
+        long now = android.os.SystemClock.uptimeMillis();
+        CommentGate g = COMMENT_GATES.get(video);
+        if (g != null && g.cw == cw && g.ch == ch && g.actCls == actCls && g.root == root
+                && now - g.at < COMMENT_TTL_MS) {
+            return g.comment;
+        }
+        boolean comment = isCommentContext(video, state);
+        CommentGate fresh = new CommentGate();
+        fresh.at = now;
+        fresh.comment = comment;
+        fresh.cw = cw;
+        fresh.ch = ch;
+        fresh.actCls = actCls;
+        fresh.root = root;
+        COMMENT_GATES.put(video, fresh);
+        return comment;
     }
 
     /** 该状态对应的详情页面板是否可见（仅图片类内容关心）。读不到视为不可见。 */
@@ -624,7 +743,7 @@ final class FitApplier {
     private static boolean isCommentContext(View video, FitState state) {
         // 判据 1：视图树（从渲染 View 向上走，评论容器类名通常带 comment/cmt）
         for (View v = video; v != null; ) {
-            if (looksComment(v.getClass().getName())) {
+            if (isCommentClass(v.getClass())) {
                 return true;
             }
             ViewParent p = v.getParent();
@@ -632,7 +751,7 @@ final class FitApplier {
         }
         // 判据 2：宿主 Activity
         Activity act = activityOf(video);
-        if (act != null && looksComment(act.getClass().getName())) {
+        if (act != null && isCommentClass(act.getClass())) {
             return true;
         }
         // 判据 3：params 上的 Fragment / pageId 字段
@@ -642,7 +761,7 @@ final class FitApplier {
             for (String fn : fragFields) {
                 try {
                     Object frag = params.getClass().getField(fn).get(params);
-                    if (frag != null && looksComment(frag.getClass().getName())) {
+                    if (frag != null && isCommentClass(frag.getClass())) {
                         return true;
                     }
                 } catch (Throwable ignored) {
@@ -666,6 +785,18 @@ final class FitApplier {
         return inForeignFullscreenWindow(video, act);
     }
 
+    /** looksComment 的按 Class 缓存：判据 1 会对每个祖先调用，避免反复 toLowerCase 分配。 */
+    private static final Map<Class<?>, Boolean> COMMENT_CLS = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static boolean isCommentClass(Class<?> c) {
+        Boolean v = COMMENT_CLS.get(c);
+        if (v == null) {
+            v = looksComment(c.getName());
+            COMMENT_CLS.put(c, v);
+        }
+        return v;
+    }
+
     /** 类名是否像评论相关（comment 包/类，或 Cmt* 缩写）。 */
     private static boolean looksComment(String className) {
         String n = className.toLowerCase(Locale.ROOT);
@@ -685,7 +816,7 @@ final class FitApplier {
         java.util.List<Object> frags = new java.util.ArrayList<>(8);
         collectFragments(act, frags);
         for (Object frag : frags) {
-            if (!looksComment(frag.getClass().getName())) {
+            if (!isCommentClass(frag.getClass())) {
                 continue;
             }
             try {
@@ -847,7 +978,11 @@ final class FitApplier {
                     });
             return;
         }
-        for (View video : new java.util.ArrayList<View>(STATES.keySet())) {
+        java.util.List<View> snapshot;
+        synchronized (STATES) {
+            snapshot = new java.util.ArrayList<>(STATES.keySet());
+        }
+        for (View video : snapshot) {
             FitState state = STATES.get(video);
             if (state == null) {
                 continue;
@@ -872,11 +1007,13 @@ final class FitApplier {
 
     private static final class Watch {
         final View container;
-        final View.OnLayoutChangeListener listener;
+        View.OnLayoutChangeListener listener;
+        int lastW = -1;
+        int lastH = -1;
 
-        Watch(View container, View.OnLayoutChangeListener listener) {
+
+        Watch(View container) {
             this.container = container;
-            this.listener = listener;
         }
     }
 
@@ -890,7 +1027,8 @@ final class FitApplier {
             old.container.removeOnLayoutChangeListener(old.listener);
         }
         final WeakReference<View> ref = new WeakReference<>(video);
-        View.OnLayoutChangeListener listener = new View.OnLayoutChangeListener() {
+        final Watch w = new Watch(container);
+        w.listener = new View.OnLayoutChangeListener() {
             @Override
             public void onLayoutChange(View v, int l, int t, int r, int b,
                                        int oldLeft, int oldTop, int oldRight, int oldBottom) {
@@ -901,8 +1039,7 @@ final class FitApplier {
                 View target = ref.get();
                 if (target == null || target.getParent() != v) {
                     v.removeOnLayoutChangeListener(this);
-                    Watch cur = (target != null) ? WATCHES.get(target) : null;
-                    if (cur != null && cur.listener == this) {
+                    if (target != null && WATCHES.get(target) == w) {
                         WATCHES.remove(target);
                     }
                     return;
@@ -914,11 +1051,18 @@ final class FitApplier {
                 if (!state.draweeFit && state.aspect <= 0.05f) {
                     return;
                 }
+                // 同尺寸重复 layout：上一次的结论仍然成立，重算只会把门控链再跑一遍
+                if (w.lastW == v.getWidth() && w.lastH == v.getHeight()) {
+                    return;
+                }
+                w.lastW = v.getWidth();
+                w.lastH = v.getHeight();
+                listenerFits++;
                 fit(target, v, state);
             }
         };
-        container.addOnLayoutChangeListener(listener);
-        WATCHES.put(video, new Watch(container, listener));
+        container.addOnLayoutChangeListener(w.listener);
+        WATCHES.put(video, w);
     }
 
     private static void unwatch(View video) {
@@ -963,13 +1107,13 @@ final class FitApplier {
             lp.width = rec[0];
             lp.height = rec[1];
             video.setLayoutParams(lp);
-            Log.d(TAG, "restore " + rec[0] + "x" + rec[1]);
+            logd("restore " + rec[0] + "x" + rec[1]);
         }
         // 当前尺寸不等于本模块上次写入值 → 抖音已自行改写，只清记录不覆盖
     }
 
     private static void log(String msg) {
-        Log.d(TAG, msg);
+        logi(msg);
     }
 
     private static void logOnce(String msg) {
@@ -1007,7 +1151,11 @@ final class FitApplier {
         }
 
         HashMap<View, Object[]> views = new HashMap<>();
-        for (View v : new ArrayList<View>(STATES.keySet())) {
+        java.util.List<View> tracked;
+        synchronized (STATES) {
+            tracked = new ArrayList<>(STATES.keySet());
+        }
+        for (View v : tracked) {
             FitState s = STATES.get(v);
             if (s == null) {
                 continue;
