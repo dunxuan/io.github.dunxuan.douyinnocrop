@@ -741,10 +741,22 @@ final class FitApplier {
      * 评论区一律不触碰（用户明确要求）。
      */
     private static boolean isCommentContext(View video, FitState state) {
+        return commentReason(video, state) != 0;
+    }
+
+    /**
+     * 同 {@link #isCommentContext}，但返回命中的判据编号（0 = 不是评论区）。
+     * 新版本抖音上主 Feed 被判成评论区时，这条日志能直接指出是第几号判据，
+     * 否则只能猜。诊断价值大于一次 int 返回的开销（有门控缓存兜着）。
+     */
+    private static int commentReason(View video, FitState state) {
         // 判据 1：视图树（从渲染 View 向上走，评论容器类名通常带 comment/cmt）
         for (View v = video; v != null; ) {
             if (isCommentClass(v.getClass())) {
-                return true;
+                if (DEBUG_LOG) {
+                    logd("comment reason=1 ancestor=" + v.getClass().getName());
+                }
+                return 1;
             }
             ViewParent p = v.getParent();
             v = (p instanceof View) ? (View) p : null;
@@ -752,7 +764,10 @@ final class FitApplier {
         // 判据 2：宿主 Activity
         Activity act = activityOf(video);
         if (act != null && isCommentClass(act.getClass())) {
-            return true;
+            if (DEBUG_LOG) {
+                logd("comment reason=2 activity=" + act.getClass().getName());
+            }
+            return 2;
         }
         // 判据 3：params 上的 Fragment / pageId 字段
         Object params = (state.params != null) ? state.params.get() : null;
@@ -762,7 +777,11 @@ final class FitApplier {
                 try {
                     Object frag = params.getClass().getField(fn).get(params);
                     if (frag != null && isCommentClass(frag.getClass())) {
-                        return true;
+                        if (DEBUG_LOG) {
+                            logd("comment reason=3 field=" + fn
+                                    + " frag=" + frag.getClass().getName());
+                        }
+                        return 3;
                     }
                 } catch (Throwable ignored) {
                     // 字段不存在或不可访问，试下一个
@@ -771,7 +790,10 @@ final class FitApplier {
             try {
                 Object pageId = params.getClass().getField("commentFeedPageId").get(params);
                 if (pageId instanceof String && !((String) pageId).isEmpty()) {
-                    return true;
+                    if (DEBUG_LOG) {
+                        logd("comment reason=3 pageId=" + pageId);
+                    }
+                    return 3;
                 }
             } catch (Throwable ignored) {
                 // 字段不可达
@@ -779,10 +801,22 @@ final class FitApplier {
         }
         // 判据 4：可见评论 Fragment 的视图包含该 View（时序竞态兜底）
         if (insideVisibleCommentFragment(video, act)) {
-            return true;
+            if (DEBUG_LOG) {
+                logd("comment reason=4 inside visible comment fragment");
+            }
+            return 4;
         }
         // 判据 5：全屏级独立窗口（评论 Dialog 等覆盖式弹窗）
-        return inForeignFullscreenWindow(video, act);
+        if (inForeignFullscreenWindow(video, act)) {
+            if (DEBUG_LOG) {
+                View root = video.getRootView();
+                logd("comment reason=5 foreign window root="
+                        + (root != null ? root.getClass().getName() : "null")
+                        + " act=" + (act != null ? act.getClass().getName() : "null"));
+            }
+            return 5;
+        }
+        return 0;
     }
 
     /** looksComment 的按 Class 缓存：判据 1 会对每个祖先调用，避免反复 toLowerCase 分配。 */

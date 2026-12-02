@@ -372,11 +372,15 @@ public final class NoCropModule extends XposedModule {
     }
 
     /**
-     * Hook CleanModeViewModel.sA(CleanModeCommand, String, boolean)：
-     * 清屏进入/退出的状态机入口（详情与 Feed 共用该 ViewModel 类）。
-     * sA 执行后直接读该 VM 的活跃来源列表 a（LinkedList，语义名）的空否——
-     * 这是状态机真值，避免镜像命令在守卫分支下漂移。
-     * 任一 VM 活跃 = 清屏中；随后全量重算：进清屏 → 图文收缩，退清屏 → 面板门控还原。
+     * Hook 清屏状态机入口（详情与 Feed 共用该 ViewModel 类）。
+     *
+     * 方法名是混淆的、跨版本会变：40.6.0 叫 `sA`，41.3.0 叫 `IF`；签名则一直是
+     * `(CleanModeCommand, String, boolean)V`。因此**先试语义名，再按签名找**——
+     * 实测 41.3.0 上只按名匹配会抛 NoSuchMethodException，清屏联动整条失效。
+     *
+     * 钩子执行后直接读该 VM 的活跃来源列表 a（LinkedList）是否为空——这是状态机
+     * 真值，避免镜像命令在守卫分支下漂移。任一 VM 活跃 = 清屏中；随后全量重算：
+     * 进清屏 → 图文收缩，退清屏 → 面板门控还原。
      *
      * 可选能力：25.0.0 没有这个类（清屏由 X/j0v 管理器承担），
      * 找不到就跳过——进清屏不额外收缩、退清屏无需还原，状态自洽，只损失清屏联动。
@@ -393,10 +397,15 @@ public final class NoCropModule extends XposedModule {
             return;
         }
         try {
-            final Method sA = vmCls.getDeclaredMethod("sA", cmdCls, String.class, boolean.class);
+            final Method sA = findCleanModeMethod(vmCls, cmdCls);
+            if (sA == null) {
+                log(Log.WARN, TAG, "clean-mode entry not found (name and signature);"
+                        + " clean-screen refit disabled");
+                return;
+            }
             // CleanModeViewModel.a：活跃清屏来源列表（LinkedList，空 = 非清屏）
             final Field activeList = vmCls.getField("a");
-            deopt("CleanModeViewModel.sA()", sA);
+            deopt("CleanModeViewModel." + sA.getName() + "()", sA);
 
             Hooker hooker = chain -> {
                 Object r = chain.proceed();
@@ -416,10 +425,41 @@ public final class NoCropModule extends XposedModule {
                 return r;
             };
             boolean replaced = installOrReplace("nocrop-clean-mode", sA, hooker, olds);
-            log(Log.INFO, TAG, (replaced ? "replaced" : "hooked") + " CleanModeViewModel.sA");
+            log(Log.INFO, TAG, (replaced ? "replaced" : "hooked")
+                    + " CleanModeViewModel." + sA.getName());
         } catch (Throwable t) {
-            log(Log.ERROR, TAG, "failed to hook CleanModeViewModel.sA", t);
+            log(Log.ERROR, TAG, "failed to hook clean-mode entry", t);
         }
+    }
+
+    /**
+     * 找清屏状态机入口：先试语义名 `sA`（40.6.0），再按签名
+     * `(CleanModeCommand, String, boolean) → void` 在类上枚举（41.3.0 的 `IF`）。
+     * 签名比名字稳定得多——混淆名每次构建都可能变，参数类型不会。
+     */
+    private static Method findCleanModeMethod(Class<?> vmCls, Class<?> cmdCls) {
+        try {
+            Method m = vmCls.getDeclaredMethod("sA", cmdCls, String.class, boolean.class);
+            m.setAccessible(true);
+            return m;
+        } catch (Throwable ignored) {
+            // 名字变了，走签名匹配
+        }
+        for (Method m : vmCls.getDeclaredMethods()) {
+            if (m.getReturnType() != void.class || m.getParameterCount() != 3) {
+                continue;
+            }
+            Class<?>[] p = m.getParameterTypes();
+            if (p[0] == cmdCls && p[1] == String.class && p[2] == boolean.class) {
+                try {
+                    m.setAccessible(true);
+                    return m;
+                } catch (Throwable ignored) {
+                    // 不可访问，继续找
+                }
+            }
+        }
+        return null;
     }
 
     /**

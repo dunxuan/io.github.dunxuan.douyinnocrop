@@ -132,6 +132,9 @@ so the surface ratio equals the video ratio and nothing gets cropped.
 3. 作用域已固定为 **抖音**(静态作用域,无需也不能更改)
 4. 强行停止并重启抖音
 
+生效后,主 Feed / 详情播放器 / 清屏全屏里的视频会按原始比例完整显示,左右不再被裁,
+多余区域显示背景。
+
 ## 构建 / Build
 
 ```powershell
