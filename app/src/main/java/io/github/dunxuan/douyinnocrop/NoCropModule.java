@@ -163,17 +163,9 @@ public final class NoCropModule extends XposedModule {
             return false;
         }
         try {
-            // detach() 是 API 102 能力。minApiVersion 已降到 101，这里必须显式守卫，
-            // 否则 101 框架上会抛 NoSuchMethodError（虽然被 catch 兜住，但 lint 的
-            // XposedNewApi 也要求写出这层判断——它同时是给读者的契约声明）。
-            if (getApiVersion() >= 102) {
-                detach();
-                log(Log.INFO, TAG, "detached from irrelevant process " + proc);
-                return true;
-            }
-            log(Log.INFO, TAG, "api " + getApiVersion()
-                    + " has no detach(); staying loaded in " + proc);
-            return false;
+            detach();
+            log(Log.INFO, TAG, "detached from irrelevant process " + proc);
+            return true;
         } catch (Throwable t) {
             log(Log.WARN, TAG, "detach failed in " + proc + ", keep going: " + t);
             return false;
@@ -495,10 +487,7 @@ public final class NoCropModule extends XposedModule {
      */
     private boolean installOrReplace(String id, Executable target, Hooker hooker,
                                      List<HookHandle> olds) {
-        // HookHandle.getId()/replaceHook() 都是 API 102 能力。olds 非空只可能出现在
-        // onHotReloaded 里（101 框架不会回调它），但仍显式守卫：lint 的 XposedNewApi
-        // 要求这段代码在静态上就体现出版本前提，读者也不必靠推断。
-        if (olds != null && getApiVersion() >= 102) {
+        if (olds != null) {
             for (HookHandle old : olds) {
                 if (old == null || !id.equals(old.getId())) {
                     continue;
@@ -513,18 +502,10 @@ public final class NoCropModule extends XposedModule {
                 }
             }
         }
-        // setId 是 API 102 才有的：降到 101 兼容旧管理器后，旧框架上调用会抛
-        // NoSuchMethodError，虽被外层 catch 吞掉，但结果是**所有钩子静默装不上**。
-        if (getApiVersion() >= 102) {
-            hook(target)
-                    .setId(id)
-                    .setExceptionMode(ExceptionMode.PROTECTIVE)
-                    .intercept(hooker);
-        } else {
-            hook(target)
-                    .setExceptionMode(ExceptionMode.PROTECTIVE)
-                    .intercept(hooker);
-        }
+        hook(target)
+                .setId(id)
+                .setExceptionMode(ExceptionMode.PROTECTIVE)
+                .intercept(hooker);
         return false;
     }
 

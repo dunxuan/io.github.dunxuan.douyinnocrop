@@ -34,32 +34,30 @@ IMAGE_COVER  → 图文封面 FIT
 CLEAN_MODE   → 清屏进出重算
 ```
 
-`onPackageReady` 的日志会逐项打印「hooked / absent」，用户报 issue 时贴这段即可定位。
+`onPackageReady` 会在 LSPosed 日志里逐项打印「hooked / absent」——这是**开发者自查**
+用的,不要求用户去抓日志:用户能反馈的信息(哪个界面没按比例显示)就足够定位到
+本表的哪一行。
 
 ## API 版本
 
-`module.prop` 现为 `minApiVersion=101` / `targetApiVersion=102`。
+`module.prop` 为 `minApiVersion=102` / `targetApiVersion=102`,与 1.2.x 一致。
 
-- 101 是拦截器链、`ExceptionMode`、`deoptimize` 的首个稳定版本；102 才有 `setId`、
-  `replaceHook`、`detach`、热重载。
-- **三处 102 用法都必须显式守卫**，libxposed 自带的 lint 规则 `XposedNewApi` 会在
-  `minApiVersion=101` 时报错：
-  - `detach()`（进程摘除）
-  - `HookHandle.getId()`（热重载时筛选上代钩子）
-  - `HookHandle.replaceHook()`（原子接管）
+跨版本支持**只针对抖音 APP 版本**,不针对框架版本:模块仍要求支持 API 102 的
+LSPosed。曾评估过把门槛降到 101 以覆盖更老的管理器,结论是不做——`setId` /
+`replaceHook` / `detach` / 热重载都是 102 能力,降级要逐处加 `getApiVersion()`
+守卫,而 101 管理器上的用户占比与收益不成正比。
 
-  只用 `try/catch` 兜住是**不够**的：`setId` 在 101 上抛 `NoSuchMethodError`，
-  被外层 catch 吞掉后结果是**所有钩子静默装不上**。守卫写成 `getApiVersion() >= 102`
-  既是运行时保护，也是给读者的契约声明。
-- 经典 API（`de.robv.android.xposed`）的旧管理器不加载现代模块，不在支持范围。
+- 经典 API(`de.robv.android.xposed`)的管理器不加载现代模块,本来就不在支持范围。
+- libxposed 自带 lint 规则 `XposedNewApi` 会拦下「minApi 低于所用 API」的调用;
+  一旦有人再动这个门槛,`.\gradlew.bat lintDebug` 必须保持零报错。
 
 ### 验证
 
 ```powershell
-.\gradlew.bat lintDebug    # XposedNewApi 零报错是降 minApi 的必要条件
+.\gradlew.bat lintDebug    # XposedNewApi 零报错：minApi 与所用 API 不矛盾
 ```
 
-改动 API 版本门槛后必须跑一次；当前两条分支均为 0 error / 0 warning。
+当前两条分支均为 0 error / 0 warning。
 
 ## 新增版本时怎么验
 
