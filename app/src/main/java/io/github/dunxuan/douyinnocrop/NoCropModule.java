@@ -669,9 +669,4 @@ public final class NoCropModule extends XposedModule {
             return null;
         }
     }
-
-    /** 早退命中次数（调试/归因用）。 */
-    static long memoHits() {
-        return memoHits;
-    }
 }
