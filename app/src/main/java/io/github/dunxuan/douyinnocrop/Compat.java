@@ -146,6 +146,10 @@ final class Compat {
     }
 
     private static ViewAccessor resolveAccessor(Class<?> cls) {
+        // 语义名一旦存在就以它为准：此时返回 null 只表示"播放器还没准备好"，
+        // 不能继续往下探测别的 getter —— 那会拿到直播播放器 View 之类的无关对象，
+        // 既适配错目标，又让绑定早退的 view 身份比较永远不成立（实测命中率从
+        // 99.9% 掉到 80%）。结构探测只服务于"根本没这个方法"的版本。
         Method named = methodInHierarchy(cls, "getVideoView");
         if (named != null && View.class.isAssignableFrom(named.getReturnType())) {
             return new ViewAccessor(named, null);
